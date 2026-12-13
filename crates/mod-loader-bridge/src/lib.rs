@@ -1,4 +1,4 @@
-//! Routes the two proxy DLLs to EML or ShroudForge.
+//! Routes proxy DLLs to EML or ShroudForge.
 //! EML remains the fallback when its standalone install has no ShroudForge config.
 
 use std::{
@@ -10,7 +10,7 @@ use std::{
 static SELECTED_BACKEND: OnceLock<Backend> = OnceLock::new();
 
 /// The selected proxy owner. EML keeps the original in-process initialization path.
-/// ShroudForge receives control through its installed `winmm.dll` bootstrap.
+/// ShroudForge's single installed Windows entrypoint is `dbghelp.dll`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Eml,
@@ -74,7 +74,7 @@ fn try_start_shroudforge() -> Handoff {
     let Some(root) = game_root() else {
         return Handoff::Failed;
     };
-    let bootstrap = root.join("winmm.dll");
+    let bootstrap = root.join("dbghelp.dll");
     let runtime = root.join("shroudforge/shroudforge-runtime.dll");
     if !bootstrap.is_file() || !runtime.is_file() {
         return Handoff::Failed;

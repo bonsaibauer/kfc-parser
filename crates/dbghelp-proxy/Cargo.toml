@@ -6,7 +6,10 @@ rust-version = "1.88"
 
 [lib]
 name = "dbghelp"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+embedded-bootstrap = []
 
 [dependencies]
 mod-loader = { path = "../mod-loader", features = ["lua", "runtime"] }

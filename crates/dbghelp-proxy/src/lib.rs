@@ -8,16 +8,24 @@ use std::ffi::CString;
 use mod_loader::Config;
 use windows::{
     Win32::{
-        Foundation::{FALSE, HINSTANCE, MAX_PATH, TRUE},
+        Foundation::{HINSTANCE, MAX_PATH},
         System::{
             Console::{AllocConsole, GetConsoleWindow},
             LibraryLoader::{GetProcAddress, LoadLibraryA},
             SystemInformation::GetSystemDirectoryA,
-            SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH},
         },
         UI::WindowsAndMessaging::{MB_OK, MessageBoxA, SW_SHOW, ShowWindow},
     },
-    core::{BOOL, PCSTR},
+    core::PCSTR,
+};
+
+#[cfg(not(feature = "embedded-bootstrap"))]
+use windows::{
+    Win32::{
+        Foundation::{FALSE, TRUE},
+        System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH},
+    },
+    core::BOOL,
 };
 
 static NAMES: [&CStr; 242] = [
@@ -524,63 +532,75 @@ forward!(sym, 239);
 forward!(symsrv, 240);
 forward!(vc7fpo, 241);
 
+/// Called by the native dbghelp entrypoint while Windows holds the loader lock.
+/// Return -1 on failure, 0 when EML owns startup, and 1 when ShroudForge owns it.
 #[unsafe(no_mangle)]
-extern "system" fn DllMain(
-    _hinst: HINSTANCE,
+pub unsafe extern "system" fn ShroudforgeProxyProcessAttach(_hinst: HINSTANCE) -> i32 {
+    std::panic::set_hook(Box::new(panic_handler));
+    if let Err(error) = unsafe { init_procs() } {
+        let message = CString::new(format!("Failed to initialize dbghelp proxy: {error}"))
+            .unwrap_or_else(|_| CString::new("Failed to initialize dbghelp proxy").unwrap());
+        unsafe {
+            MessageBoxA(
+                None,
+                PCSTR::from_raw(message.as_ptr() as _),
+                PCSTR::from_raw(c"ShroudForge startup failed".as_ptr() as _),
+                MB_OK,
+            );
+        }
+        return -1;
+    }
+
+    match mod_loader_bridge::selected_backend() {
+        mod_loader_bridge::Backend::ShroudForge => 1,
+        mod_loader_bridge::Backend::Eml => {
+            let enable_console = std::env::var("EML_CONSOLE")
+                .map(|value| matches!(value.to_lowercase().as_str(), "true" | "1" | "yes"))
+                .unwrap_or(false);
+            let config = Config::load("eml.json").unwrap_or_default();
+            if enable_console || config.enable_console {
+                crate::enable_console();
+            }
+            init::init(config);
+            0
+        }
+    }
+}
+
+/// EML owns teardown only for an explicit FreeLibrary detach. ShroudForge's
+/// native bootstrap owns its worker and child-process shutdown separately.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ShroudforgeProxyProcessDetach(process_terminating: i32) {
+    if process_terminating == 0
+        && mod_loader_bridge::selected_backend() == mod_loader_bridge::Backend::Eml
+    {
+        init::deinit();
+    }
+}
+
+// The standalone EML proxy keeps its original DllMain. ShroudForge's combined
+// dbghelp entry uses the C++ DllMain so both initializers share one module.
+#[cfg(not(feature = "embedded-bootstrap"))]
+#[unsafe(no_mangle)]
+unsafe extern "system" fn DllMain(
+    module: HINSTANCE,
     reason: u32,
-    _reserved: *mut c_void,
+    reserved: *mut c_void,
 ) -> BOOL {
-    #[allow(non_snake_case)] // false positive
     match reason {
         DLL_PROCESS_ATTACH => {
-            std::panic::set_hook(Box::new(panic_handler));
-
-            match unsafe { init_procs() } {
-                Ok(()) => {
-                    // EML versus ShroudForge: the bridge selects the owner once. EML
-                    // runs the original initialization below. ShroudForge loads its
-                    // own bootstrap and must not also start EML in this proxy.
-                    match mod_loader_bridge::try_start() {
-                        mod_loader_bridge::Handoff::Started => {}
-                        mod_loader_bridge::Handoff::EmlSelected => {
-                            let enable_console = std::env::var("EML_CONSOLE")
-                                .map(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes"))
-                                .unwrap_or(false);
-
-                            let config = Config::load("eml.json")
-                                .unwrap_or_default();
-
-                            if enable_console || config.enable_console {
-                                crate::enable_console();
-                            }
-
-                            init::init(config);
-                        }
-                        // A selected ShroudForge installation must not fall through to EML.
-                        mod_loader_bridge::Handoff::Failed => return FALSE,
-                    }
-                }
-                Err(e) => {
-                    panic!("Failed to initialize dbghelp proxy: {e}");
-                }
+            if unsafe { ShroudforgeProxyProcessAttach(module) } == 0 {
+                TRUE
+            } else {
+                FALSE
             }
         }
         DLL_PROCESS_DETACH => {
-            // A non-null lpReserved means the process is terminating. Other threads
-            // are already gone and thread-local storage (used by logging) may
-            // already be destroyed, so do not run any cleanup in that case.
-            // EML teardown runs only after EML startup. ShroudForge owns its
-            // lifecycle and skipped this proxy's EML initialization.
-            if _reserved.is_null()
-                && mod_loader_bridge::selected_backend() == mod_loader_bridge::Backend::Eml
-            {
-                init::deinit();
-            }
+            unsafe { ShroudforgeProxyProcessDetach((!reserved.is_null()) as i32) };
+            TRUE
         }
-        _ => {}
+        _ => TRUE,
     }
-
-    TRUE
 }
 
 pub fn enable_console()  {
