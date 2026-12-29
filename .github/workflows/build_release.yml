@@ -2,17 +2,76 @@ name: Build Release Binaries
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, e.g. 0.3.0. Leave empty to build only.'
+        required: false
+        type: string
   push:
     branches:
       - main
+    tags:
+      - 'sf-v*'
     paths-ignore:
       - "docs/**"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  parser:
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.88.0'
+          targets: x86_64-pc-windows-gnu
+
+      - name: Validate release version
+        id: release
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          if ($env:GITHUB_REF.StartsWith('refs/tags/sf-v')) {
+            $version = $env:GITHUB_REF_NAME.Substring(4)
+          }
+          if ([string]::IsNullOrEmpty($version)) {
+            exit 0
+          }
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Enter a release version such as 0.3.0, without the sf-v prefix.'
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            throw 'Publish releases from main. Leave the version empty to build another branch.'
+          }
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to read Cargo package versions.' }
+          if (@($metadata.packages | Where-Object { $_.version -ne $version }).Count -ne 0) {
+            throw "Update the workspace version and Cargo.lock to $version before publishing."
+          }
+          "tag=sf-v$version" >> $env:GITHUB_OUTPUT
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: parser-tests
+
+      - name: Test parser and resource writer
+        run: cargo test --target x86_64-pc-windows-gnu -p kfc-base -p kfc-resource --locked --verbose
+
   tools:
+    needs: parser
     strategy:
       matrix:
         binary:
@@ -45,7 +104,7 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.binary.nightly && 'nightly' || '1.88.0' }}
+          toolchain: '1.88.0'
           targets: ${{ matrix.binary.target }}
 
       - name: Cache
@@ -56,11 +115,11 @@ jobs:
       # Build and Test
 
       - name: Build
-        run: cargo ${{ matrix.binary.nightly && '+nightly' || '' }} build --target ${{ matrix.binary.target }} -p ${{ matrix.binary.name }} --locked --verbose --profile ${{ matrix.profile }}
+        run: cargo build --target ${{ matrix.binary.target }} -p ${{ matrix.binary.name }} --locked --verbose --profile ${{ matrix.profile }}
 
       - name: Test
         if: ${{ matrix.binary.test == true }}
-        run: cargo ${{ matrix.binary.nightly && '+nightly' || '' }} test --target ${{ matrix.binary.target }} -p ${{ matrix.binary.name }} --locked --verbose --profile ${{ matrix.profile }}
+        run: cargo test --target ${{ matrix.binary.target }} -p ${{ matrix.binary.name }} --locked --verbose --profile ${{ matrix.profile }}
 
       # Upload
 
@@ -71,3 +130,47 @@ jobs:
           path: target/${{ matrix.binary.target }}/${{ matrix.profile == 'dev' && 'debug' || matrix.profile}}/${{ matrix.binary.output }}
           retention-days: 90
           if-no-files-found: error
+
+  publish:
+    needs: [parser, tools]
+    if: needs.parser.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.parser.outputs.tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.parser.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '* (release)'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
+        shell: bash
+        run: |
+          for name in dbghelp.dll dinput8.dll emm.exe kfc-parser.exe; do
+            test -s "release-assets/$name"
+          done
+          test "$(find release-assets -type f | wc -l)" -eq 4
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists. Refusing to overwrite it."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a "$RELEASE_TAG" "$GITHUB_SHA" -m "ShroudForge v${RELEASE_TAG#sf-v}"
+            git push origin "refs/tags/$RELEASE_TAG"
+          fi
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+          gh release edit "$RELEASE_TAG" --draft=false --latest

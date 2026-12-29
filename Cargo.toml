@@ -26,7 +26,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Brabb3l"]
 license = "GPL-3.0-or-later"
 license-file = "LICENSE"
