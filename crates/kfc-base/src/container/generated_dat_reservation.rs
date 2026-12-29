@@ -21,6 +21,8 @@ pub(super) fn reserve(
 ) -> io::Result<Reservation> {
     let prefix = format!("{stem}_");
     let suffix = format!(".{extension}");
+    #[cfg(windows)]
+    let (prefix, suffix) = (prefix.to_ascii_lowercase(), suffix.to_ascii_lowercase());
     let mut occupied = BTreeMap::new();
 
     for entry in fs::read_dir(source)? {
@@ -29,6 +31,11 @@ pub(super) fn reserve(
         let Some(name) = name.to_str() else {
             continue;
         };
+        // Windows also resolves DAT names with different ASCII casing.
+        #[cfg(windows)]
+        let normalized_name = name.to_ascii_lowercase();
+        #[cfg(windows)]
+        let name = normalized_name.as_str();
         let Some(digits) = name
             .strip_prefix(&prefix)
             .and_then(|name| name.strip_suffix(&suffix))
@@ -42,7 +49,7 @@ pub(super) fn reserve(
         let index = digits
             .parse::<usize>()
             .map_err(|_| Error::new(ErrorKind::InvalidData, "DAT index overflow"))?;
-        if index > u16::MAX as usize || name != format!("{stem}_{index:03}.{extension}") {
+        if index > u16::MAX as usize || name != format!("{prefix}{index:03}{suffix}") {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "noncanonical or out-of-format source DAT",

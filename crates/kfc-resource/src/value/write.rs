@@ -943,12 +943,15 @@ impl Value {
             writer.path.pop();
         }
 
-        // fill remaining space with zeroes
+        // Extend storage without overwriting fields written at higher offsets.
         let end_offset = offset + variant_type.size as u64;
 
         if writer.stream_position()? < end_offset {
-            writer.seek(SeekFrom::Start(end_offset - 1))?;
-            writer.write_u8(0)?;
+            if writer.seek(SeekFrom::End(0))? < end_offset {
+                writer.seek(SeekFrom::Start(end_offset - 1))?;
+                writer.write_u8(0)?;
+            }
+            writer.seek(SeekFrom::Start(end_offset))?;
         }
 
         Ok(())
